@@ -19,10 +19,29 @@ cd server
 pnpm install
 ```
 
-5. Run the server:  `pnpm start`
+5. In the `server` folder, copy `.env.test` to `.env` and add your Project Id
 
-6. Open in your browser http://localhost:5173/ 
-(the frontend address must be the same that you have in the server cors config)
+```
+PROJECT_ID=...
+FRONTEND_URL=http://localhost:5174
+```
+
+`FRONTEND_URL` is used for CORS and as the expected domain of the sign-in message. Set it to your own URL when you deploy.
+
+6. Run the server:  `pnpm start`
+
+7. Open in your browser http://localhost:5174/ 
+(the address must match `FRONTEND_URL`)
+
+## Security note
+
+Earlier versions of this example only checked that the signature matched the message. They accepted messages signed for another website, expired messages and replayed messages. If you copied `server/server.js` before this note was added, update your server so that it:
+
+- stores the nonce in the visitor's session, rejects sign-ins without one, and uses each nonce once
+- checks the domain in the message against a value from server config, not from the request
+- checks the message expiry
+
+`verifySignature` from `@reown/appkit-siwe` only checks the signature, so it is not enough for a login on its own.
 
 ## Reference
 

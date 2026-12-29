@@ -2,12 +2,8 @@ import cors from 'cors';
 import express from 'express';
 import Session from 'express-session';
 import { generateNonce } from 'siwe';
-import {
-  /* verifySignature, */
-  getAddressFromMessage,
-  getChainIdFromMessage,
-} from '@reown/appkit-siwe'
 import { createPublicClient, http } from 'viem'
+import { parseSiweMessage } from 'viem/siwe'
 
 
 // get env variables
@@ -15,28 +11,42 @@ import dotenv from 'dotenv';
 dotenv.config();
 // get Project ID
 const projectId = process.env.PROJECT_ID;
+// URL of your frontend. Sign-in messages made for any other domain are rejected,
+// so this must come from server config, never from the request.
+const frontendUrl = new URL(process.env.FRONTEND_URL || 'http://localhost:5174');
 
 const app = express();
 
 // configure cors and sessions
 app.use(cors({
-  origin: 'http://localhost:5174', // frontend URL
+  origin: frontendUrl.origin,
   credentials: true,
 }))
 app.use(express.json())
 app.use(Session({
   name: 'siwe-quickstart',
   secret: "siwe-quickstart-secret",
-  resave: true,
+  resave: false, // a parallel request must not write a used nonce back
   saveUninitialized: true,
   cookie: { secure: false, sameSite: true }
 }));
 
-// generate a nonce
-app.get('/nonce', function (_, res) {
-    res.setHeader('Content-Type', 'text/plain');
+const saveSession = (req) =>
+  new Promise((resolve, reject) => {
+    req.session.save((error) => (error ? reject(error) : resolve()));
+  });
+
+// generate a nonce and keep it in the visitor's session, to compare it in /verify
+app.get('/nonce', function (req, res) {
     console.log("/nonce");
-    res.send(generateNonce());
+    req.session.nonce = generateNonce();
+    req.session.save((error) => {
+      if (error) {
+        return res.status(500).json({ message: 'Could not save the nonce' });
+      }
+      res.setHeader('Content-Type', 'text/plain');
+      res.send(req.session.nonce);
+    });
 });
 
 // verify the message
@@ -45,49 +55,45 @@ app.post('/verify', async (req, res) => {
       if (!req.body.message) {
         return res.status(400).json({ error: 'SiweMessage is undefined' });
       }
-      const message = req.body.message;
+      const { message, signature } = req.body;
 
-      const address = getAddressFromMessage(message);
-      let chainId = getChainIdFromMessage(message);
-      
+      // Each nonce is valid for one attempt: remove it before verifying.
+      const nonce = req.session.nonce;
+      req.session.nonce = null;
+      await saveSession(req);
 
-// for the moment, the verifySignature is not working with social logins and emails  with non deployed smart accounts    
-/*       const isValid = await verifySignature({
-        address,
-        message,
-        signature: req.body.signature,
-        chainId,
-        projectId,
-      }); */
- // we are going to use https://viem.sh/docs/actions/public/verifyMessage.html   
+      // verifySiweMessage skips the nonce check when nonce is undefined,
+      // so a missing nonce has to be rejected here.
+      if (!nonce) {
+        throw new Error('Request a nonce before signing in');
+      }
+
+      const { address, chainId } = parseSiweMessage(message);
+      if (!address || !chainId) {
+        throw new Error('Invalid SIWE message');
+      }
+
       const publicClient = createPublicClient(
         {
           transport: http(
-            `https://rpc.walletconnect.org/v1/?chainId=${chainId}&projectId=${projectId}`
+            `https://rpc.walletconnect.org/v1/?chainId=eip155:${chainId}&projectId=${projectId}`
           )
         }
       );
-      const isValid = await publicClient.verifyMessage({
+      // A valid signature alone is not a login: it could come from a message signed
+      // for another site. verifySiweMessage also checks the domain, nonce and expiry.
+      // https://viem.sh/docs/siwe/actions/verifySiweMessage
+      const isValid = await publicClient.verifySiweMessage({
         message,
-        address,
-        signature: req.body.signature
+        signature,
+        domain: frontendUrl.host,
+        nonce,
       });
-// end o view verifyMessage      
 
       if (!isValid) {
-        // throw an error if the signature is invalid
-        throw new Error('Invalid signature');
+        throw new Error('Invalid sign-in message or signature');
       }
-      if (chainId.includes(":")) {
-        chainId = chainId.split(":")[1];
-      }
-      // Convert chainId to a number
-      chainId = Number(chainId);
 
-      if (isNaN(chainId)) {
-          throw new Error("Invalid chainId");
-      }
-      
       // save the session with the address and chainId (SIWESession)
       req.session.siwe = { address, chainId };
       req.session.save(() => res.status(200).send(true));
